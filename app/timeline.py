@@ -26,11 +26,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Sequence
 
 UTC = timezone.utc
+
+MIN_DRIFT_PPM = 1.0
+MAX_DRIFT_PPM = 1000.0
+_CHECK_TOLERANCE_SECONDS = 1e-6
 
 
 # ---------------------------------------------------------------------------
@@ -289,4 +294,335 @@ def estimate_alarm(
         rejected_samples=rejected,
         inconsistent=bool(projected) and window is None,
         projections=details,
+    )
+
+
+
+# ---------------------------------------------------------------------------
+# Gate check for a proposed drift cap
+# ---------------------------------------------------------------------------
+#
+# Before a dispatcher may change the gateway's drift cap, the sync samples of
+# the current round are used as a self-consistency proof for the *new* cap.
+#
+# Pairwise condition (the dispatcher's rule, true-UTC domain):
+#
+#     D = L_i - L_j        local-reading difference
+#     E = T_i - T_j        true-UTC difference of the same two samples
+#     |E - D| <= r * |E|   with r = drift_ppm * 1e-6
+#
+# Equivalently, for D > 0, E must lie in [D/(1+r), D/(1-r)]; for D < 0 the
+# interval is mirrored.  (D = 0 forces E = 0: "同一本地读数对应同一真实时刻"
+# is exactly the D = 0 band.)
+#
+# Each sample must first have a real instant available in its own UTC range.
+# "整组取值须同时成立" means one true instant per sample has to satisfy the
+# range constraints and every pairwise band at once.  Those are difference
+# constraints, so the check is an STP:
+#
+#     node S  == fixed origin (x_S = 0), node i == true instant of sample i
+#     x_i - x_S <= U_i^hi        (upper end of the sample's UTC range)
+#     x_S - x_i <= -U_i^lo       (lower end)
+#     x_i - x_j <= b_ij          (pairwise upper band)
+#     x_j - x_i <= -a_ij         (pairwise lower band)
+#
+# Feasible iff there is no negative cycle.  A source-to-node shortest-path
+# solution is then a concrete simultaneous witness, which the caller gets as
+# ``conforming_true_utc`` per sample.
+#
+# Reporting a contradiction: a pair whose own range/band intersection is empty
+# is a genuine pair conflict.  When all pairs pass, any negative cycle involves
+# at least two samples; the two ids on that cycle are reported instead.
+#
+# Fewer than two distinct local readings cannot prove a rate at all -> ask for
+# more samples (``fewer_than_two_local_readings``).
+
+
+@dataclass(frozen=True)
+class DriftCheckResult:
+    ok: bool
+    drift_ppm: float
+    checked_sample_ids: list[str] = field(default_factory=list)
+    rejected_sample_ids: list[str] = field(default_factory=list)
+    reason: str = ""
+    offending_sample_ids: list[str] = field(default_factory=list)
+    offending_local_delta_seconds: Optional[float] = None
+    offending_true_delta_seconds: Optional[list[float]] = None
+    witness: list[dict] = field(default_factory=list)
+
+    @property
+    def needs_more_samples(self) -> bool:
+        return self.reason == "fewer_than_two_local_readings"
+
+    def as_view(self) -> dict:
+        return {
+            "ok": self.ok,
+            "proposed_drift_ppm": self.drift_ppm,
+            "reason": self.reason,
+            "needs_more_samples": self.needs_more_samples,
+            "checked_sample_ids": list(self.checked_sample_ids),
+            "rejected_sample_ids": list(self.rejected_sample_ids),
+            "conflicting_sample_ids": list(self.offending_sample_ids),
+            "conflicting_local_delta_seconds": self.offending_local_delta_seconds,
+            "conflicting_true_delta_seconds": self.offending_true_delta_seconds,
+            "witness": list(self.witness),
+        }
+
+
+def _check_tolerance_seconds() -> float:
+    return 1e-6
+
+
+def pair_true_delta_interval(
+    local_delta_seconds: float, drift_ppm: float
+) -> tuple[float, float]:
+    """True-UTC delta band implied by a local delta under ``drift_ppm``.
+
+    ``|E - D| <= r|E|`` is solved for E.  The band always contains D itself
+    (when D != 0) and is wider the larger |D| is.
+    """
+    rate = drift_ppm * 1e-6
+    if rate >= 1:
+        raise ValueError("drift_ppm must be below 1,000,000")
+    if local_delta_seconds > 0:
+        return local_delta_seconds / (1 + rate), local_delta_seconds / (1 - rate)
+    if local_delta_seconds < 0:
+        return local_delta_seconds / (1 - rate), local_delta_seconds / (1 + rate)
+    return 0.0, 0.0
+
+
+def _true_delta_seconds(a: datetime, b: datetime) -> float:
+    return (a - b).total_seconds()
+
+
+def _window_delta_interval(a: TimeSample, b: TimeSample) -> tuple[float, float]:
+    """Possible T_a - T_b (true delta) given only the two UTC ranges."""
+    return (
+        _true_delta_seconds(a.utc_low, b.utc_high),
+        _true_delta_seconds(a.utc_high, b.utc_low),
+    )
+
+
+@dataclass
+class _Constraint:
+    src: int
+    dst: int
+    weight: float
+
+
+def _difference_constraints(
+    samples: Sequence[TimeSample], drift_ppm: float, origin: datetime
+) -> list[_Constraint]:
+    """Build the STP.  Node 0 is the fixed origin; nodes 1..n are samples.
+
+    Weights are seconds relative to ``origin`` so the numbers stay modest and
+    the witness remains exact at sub-microsecond scale.  Moving the origin is
+    a gauge shift: feasibility and the witness shifted back are unchanged.
+    """
+    edges: list[_Constraint] = []
+    for idx, s in enumerate(samples, start=1):
+        # x_i - x_S <= U^hi   ->  edge S -> i with weight U^hi
+        edges.append(
+            _Constraint(0, idx, _true_delta_seconds(s.utc_high, origin))
+        )
+        # x_S - x_i <= -U^lo  ->  edge i -> S with weight -U^lo
+        edges.append(
+            _Constraint(idx, 0, -_true_delta_seconds(s.utc_low, origin))
+        )
+    for i, a in enumerate(samples, start=1):
+        for j, b in enumerate(samples, start=1):
+            if i == j:
+                continue
+            d = (a.local_ts - b.local_ts).total_seconds()
+            lo, hi = pair_true_delta_interval(d, drift_ppm)
+            edges.append(_Constraint(j, i, hi))
+            edges.append(_Constraint(i, j, -lo))
+    return edges
+
+
+def _bellman_ford(
+    n_nodes: int, edges: Sequence[_Constraint], source: int
+) -> tuple[list[float], Optional[list[int]]]:
+    """Shortest paths from ``source``; also returns a negative cycle if any.
+
+    The returned cycle is a list of node ids in the order it was walked.  An
+    edge from a node back to the source closes it; we report the nodes after
+    the source (the sample nodes involved).
+    """
+    inf = float("inf")
+    dist = [inf] * n_nodes
+    prev = [-1] * n_nodes
+    dist[source] = 0.0
+    for _ in range(n_nodes):
+        changed = False
+        for e in edges:
+            cand = dist[e.src] + e.weight
+            if cand < dist[e.dst] - 1e-12:
+                dist[e.dst] = cand
+                prev[e.dst] = e.src
+                changed = True
+        if not changed:
+            return dist, None
+    # Still relaxing after n-1 rounds: a negative cycle exists.
+    node = next(i for i in range(n_nodes) if dist[i] < inf)
+    for _ in range(n_nodes):
+        node = prev[node]
+        if node < 0:
+            return dist, None
+    cycle = [node]
+    cur = prev[node]
+    while cur != node and cur >= 0:
+        cycle.append(cur)
+        cur = prev[cur]
+    cycle.append(node)
+    cycle.reverse()
+    return dist, cycle
+
+
+def _format_utc_precise(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat(timespec="microseconds").replace(
+        "+00:00", "Z"
+    )
+
+
+def check_drift_cap(
+    samples: Iterable[TimeSample], drift_ppm: float
+) -> DriftCheckResult:
+    """Decide whether the proposed cap holds for the whole sample set."""
+    if not math.isfinite(drift_ppm):
+        raise ValueError("drift_ppm must be finite")
+    if not MIN_DRIFT_PPM <= drift_ppm <= MAX_DRIFT_PPM:
+        raise ValueError(
+            f"drift_ppm must be within {int(MIN_DRIFT_PPM)}..{int(MAX_DRIFT_PPM)} ppm"
+        )
+    rate = drift_ppm * 1e-6
+    tol = _check_tolerance_seconds()
+
+    accepted: list[TimeSample] = []
+    rejected: list[str] = []
+    for sample in samples:
+        try:
+            sample.validate()
+        except ValueError:
+            rejected.append(sample.sample_id)
+            continue
+        accepted.append(sample)
+    accepted.sort(key=lambda s: (s.local_ts, s.sample_id))
+
+    ids = [s.sample_id for s in accepted]
+    distinct_readings = len({s.local_ts for s in accepted})
+
+    # Every sample must offer at least one real instant in its own range.
+    for s in accepted:
+        if s.utc_low > s.utc_high:  # defensive: validate() already rejects
+            return DriftCheckResult(
+                ok=False,
+                drift_ppm=drift_ppm,
+                checked_sample_ids=ids,
+                rejected_sample_ids=rejected,
+                reason="sample_has_no_true_instant",
+                offending_sample_ids=[s.sample_id, s.sample_id],
+                offending_local_delta_seconds=0.0,
+                offending_true_delta_seconds=None,
+            )
+
+    # 1. Pair conflicts first: these are the contradictions we can pin on two
+    #    ids.  Keep the widest miss if several pairs fail.
+    worst: Optional[tuple[float, TimeSample, TimeSample, float, float, float]] = None
+    for i, a in enumerate(accepted):
+        for b in accepted[i + 1:]:
+            d = (a.local_ts - b.local_ts).total_seconds()
+            band_lo, band_hi = pair_true_delta_interval(d, drift_ppm)
+            win_lo, win_hi = _window_delta_interval(a, b)
+            overlap_lo = max(win_lo, band_lo)
+            overlap_hi = min(win_hi, band_hi)
+            miss = max(0.0, overlap_lo - overlap_hi)
+            if miss > tol and (worst is None or miss > worst[0]):
+                worst = (miss, a, b, overlap_lo, overlap_hi, d)
+    if worst is not None:
+        _, a, b, overlap_lo, overlap_hi, d = worst
+        return DriftCheckResult(
+            ok=False,
+            drift_ppm=drift_ppm,
+            checked_sample_ids=ids,
+            rejected_sample_ids=rejected,
+            reason="samples_contradict_new_cap",
+            offending_sample_ids=[a.sample_id, b.sample_id],
+            offending_local_delta_seconds=round(d, 6),
+            offending_true_delta_seconds=[
+                round(overlap_lo, 6),
+                round(overlap_hi, 6),
+            ],
+        )
+
+    # 2. Only now, if there are fewer than two local readings, the set still
+    #    cannot prove a rate -- but if step 1 reported nothing, ask for more
+    #    samples (a contradiction is always the more actionable answer).
+    if distinct_readings < 2:
+        return DriftCheckResult(
+            ok=False,
+            drift_ppm=drift_ppm,
+            checked_sample_ids=ids,
+            rejected_sample_ids=rejected,
+            reason="fewer_than_two_local_readings",
+        )
+
+    # 3. Joint feasibility + witness via the STP.  Anchor the gauge at the
+    #    earliest UTC low so the witness seconds stay small and exact.
+    origin = min(s.utc_low for s in accepted)
+    edges = _difference_constraints(accepted, drift_ppm, origin)
+    dist, cycle = _bellman_ford(len(accepted) + 1, edges, source=0)
+    if cycle is not None:
+        sample_nodes = [n for n in cycle if n != 0]
+        if len(sample_nodes) >= 2:
+            pair = (sample_nodes[0], sample_nodes[-1])
+        else:
+            pair = (sample_nodes[0], sample_nodes[0]) if sample_nodes else (1, 1)
+        pair_ids = [accepted[node - 1].sample_id for node in pair]
+        return DriftCheckResult(
+            ok=False,
+            drift_ppm=drift_ppm,
+            checked_sample_ids=ids,
+            rejected_sample_ids=rejected,
+            reason="samples_contradict_new_cap",
+            offending_sample_ids=pair_ids,
+        )
+
+    # 4. Verify the witness against every constraint, and report it.
+    witness_time = {
+        s.sample_id: origin + timedelta(seconds=dist[idx])
+        for idx, s in enumerate(accepted, start=1)
+    }
+    for s in accepted:
+        t = witness_time[s.sample_id]
+        if not (s.utc_low <= t <= s.utc_high):
+            raise RuntimeError(
+                f"internal: witness for {s.sample_id} left its UTC range"
+            )
+    for i, a in enumerate(accepted):
+        for b in accepted[i + 1:]:
+            d = (a.local_ts - b.local_ts).total_seconds()
+            e = (witness_time[a.sample_id] - witness_time[b.sample_id]).total_seconds()
+            if abs(e - d) > rate * abs(e) + tol:
+                raise RuntimeError(
+                    f"internal: witness violates pair {a.sample_id}/{b.sample_id}"
+                )
+
+    witness = [
+        {
+            "sample_id": s.sample_id,
+            "local_ts": format_instant(s.local_ts),
+            "utc_low": format_utc(s.utc_low),
+            "utc_high": format_utc(s.utc_high),
+            "conforming_true_utc": _format_utc_precise(witness_time[s.sample_id]),
+        }
+        for s in accepted
+    ]
+    return DriftCheckResult(
+        ok=True,
+        drift_ppm=drift_ppm,
+        checked_sample_ids=ids,
+        rejected_sample_ids=rejected,
+        reason="cap_holds_for_all_samples",
+        witness=witness,
     )

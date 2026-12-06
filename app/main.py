@@ -24,8 +24,8 @@ from fastapi import FastAPI, HTTPException, Path
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, model_validator
 
-from .store import DrillStore
-from .timeline import parse_instant, parse_utc
+from .store import ConfigChangeConflict, DrillStore, DriftCheckFailed
+from .timeline import MAX_DRIFT_PPM, MIN_DRIFT_PPM, parse_instant, parse_utc
 
 UTC = timezone.utc
 DEFAULT_OFFSET_MINUTES = 480  # gateway in UTC+08:00
@@ -49,7 +49,21 @@ app = FastAPI(
         "Each alarm always carries its original gateway-local reading.  "
         "`utc_window` is frozen at publication (`window_final`); "
         "`review_utc_window` is what the currently known samples would say and "
-        "is informational only."
+        "is informational only.\n\n"
+        "Drift-cap change (1..1000 ppm): `POST /api/config/drift-cap/check` "
+        "tests a proposed cap against the current round without changing "
+        "anything.  It needs at least two distinct local readings (otherwise "
+        "`needs_more_samples`).  Each sample must have a real instant in its "
+        "own UTC range, all instants must hold simultaneously, and every pair "
+        "`(i, j)` must satisfy `|E - D| <= r*|E|` with `D = L_i - L_j`, "
+        "`E = T_i - T_j`, `r = ppm*1e-6`; equal local readings share one true "
+        "instant.  On a contradiction the response names the two sample ids "
+        "(`conflicting_sample_ids`, the pair with the largest miss, even when "
+        "they are not adjacent).  `POST /api/config/drift-cap` then commits "
+        "with the round id/revision from the check; if samples arrived in "
+        "between, it answers 409 `round_changed_retry` and the cap is unchanged. "
+        "The new cap takes effect for not-yet-published alarms (recomputed "
+        "immediately); already published alarms keep their original UTC label."
     ),
 )
 
@@ -127,6 +141,34 @@ class SampleCreate(BaseModel):
         if parse_utc(self.utc_low) > parse_utc(self.utc_high):
             raise ValueError("utc_low must not be after utc_high")
         return self
+
+
+class DriftCheckRequest(BaseModel):
+    drift_ppm: float = Field(
+        ..., ge=MIN_DRIFT_PPM, le=MAX_DRIFT_PPM,
+        description="Proposed maximum local clock drift, parts per million "
+        "(same 1..1000 ppm range as the drill configuration).",
+        json_schema_extra={"examples": [500]},
+    )
+
+
+class DriftApplyRequest(BaseModel):
+    drift_ppm: float = Field(
+        ..., ge=MIN_DRIFT_PPM, le=MAX_DRIFT_PPM,
+        description="New maximum local clock drift, parts per million.",
+        json_schema_extra={"examples": [500]},
+    )
+    checked_round: int = Field(
+        ..., ge=1,
+        description="round_id returned by the preceding check.",
+        json_schema_extra={"examples": [1]},
+    )
+    checked_revision: int = Field(
+        ..., ge=1,
+        description="revision returned by the preceding check. If samples "
+        "arrived since, the change is refused and must be re-checked.",
+        json_schema_extra={"examples": [1]},
+    )
 
 
 class AlarmCreate(BaseModel):
@@ -244,6 +286,63 @@ def get_alarm(alarm_id: Annotated[str, Path(min_length=1)]) -> dict:
     if view is None:
         raise HTTPException(status_code=404, detail=f"unknown alarm {alarm_id!r}")
     return view
+
+
+@app.post(
+    "/api/config/drift-cap/check",
+    summary="Check a proposed drift cap against the current round (read-only)",
+)
+def check_drift_cap_endpoint(body: DriftCheckRequest) -> dict:
+    result = store.check_drift_cap(body.drift_ppm)
+    view = result.as_view()
+    view["round"] = store.round_view()
+    view["current_drift_ppm"] = store.drift_ppm
+    return view
+
+
+@app.post(
+    "/api/config/drift-cap",
+    summary="Apply a new drift cap, re-verified against the same round",
+    responses={
+        409: {"description": "Round/samples moved, or too few distinct local "
+               "readings (retry / add samples)"},
+        422: {"description": "No contradicting pair found, but the proposed "
+               "cap does not hold for the round"},
+    },
+)
+def apply_drift_cap_endpoint(body: DriftApplyRequest) -> dict:
+    try:
+        return store.apply_drift_cap(
+            body.drift_ppm,
+            expected_round=body.checked_round,
+            expected_revision=body.checked_revision,
+        )
+    except ConfigChangeConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "reason": "round_changed_retry",
+                "message": str(exc),
+                "checked_round": body.checked_round,
+                "checked_revision": body.checked_revision,
+                "current_round": store.round_id,
+                "current_revision": exc.current_revision,
+                "hint": "re-run /api/config/drift-cap/check and apply again",
+            },
+        ) from exc
+    except DriftCheckFailed as exc:
+        result = exc.result
+        raise HTTPException(
+            status_code=409 if result.needs_more_samples else 422,
+            detail={
+                "reason": result.reason,
+                "message": "proposed drift cap does not hold for this round; "
+                "the current cap is unchanged",
+                **result.as_view(),
+            },
+        ) from exc
+    except ValueError as exc:
+        raise _domain_error(exc) from exc
 
 
 @app.post("/api/demo/reset", summary="Reset the drill (optionally re-configure)")

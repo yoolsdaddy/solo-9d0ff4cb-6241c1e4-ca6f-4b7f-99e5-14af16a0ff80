@@ -3,7 +3,7 @@
 Run:  python -m pytest -q
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -154,3 +154,132 @@ def test_drift_widens_intersection_under_large_gap():
     assert est.window is not None
     slack = 7200 * 1000 * 1e-6 / (1 - 1000 * 1e-6)
     assert est.window.width_seconds == pytest.approx(2 + 2 * slack, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Drift-cap gate check
+# ---------------------------------------------------------------------------
+
+from app.timeline import (  # noqa: E402  (grouped with this section)
+    check_drift_cap,
+    pair_true_delta_interval,
+)
+
+
+def _s(sid: str, local_s: float, true_s: float) -> TimeSample:
+    """A sample at local instant ``local_s`` (seconds after 02:00) whose only
+    possible true instant is ``true_s`` seconds after 02:00."""
+    base = dt(6, 2, 0)
+    return TimeSample(
+        sid,
+        base + timedelta(seconds=local_s),
+        base + timedelta(seconds=true_s),
+        base + timedelta(seconds=true_s),
+    )
+
+
+def test_pair_band_contains_the_local_delta_and_mirrors_for_negative():
+    lo, hi = pair_true_delta_interval(600, 1000)
+    assert lo == pytest.approx(600 / 1.001)
+    assert hi == pytest.approx(600 / 0.999)
+    lo, hi = pair_true_delta_interval(-600, 1000)
+    assert lo == pytest.approx(-600 / 0.999)
+    assert hi == pytest.approx(-600 / 1.001)
+
+
+def test_no_sample_or_one_reading_asks_for_more_samples():
+    assert check_drift_cap([], 500).needs_more_samples
+    # Two ranges that cannot share an instant on one reading are themselves
+    # a contradiction; otherwise the answer is "add samples".
+    r = check_drift_cap([_s("a", 0, 0), _s("b", 0, 0.5)], 500)
+    assert r.reason == "samples_contradict_new_cap"
+    r = check_drift_cap(
+        [
+            TimeSample("a", dt(6, 2, 0), dt(6, 2, 0), dt(6, 2, 5)),
+            TimeSample("b", dt(6, 2, 0), dt(6, 2, 1), dt(6, 2, 5)),
+        ],
+        500,
+    )
+    assert r.needs_more_samples
+    assert not r.ok
+
+
+def test_exact_samples_hold_across_the_whole_ppm_range():
+    samples = [_s("a", 0, 1), _s("b", 600, 601)]
+    assert check_drift_cap(samples, 1).ok
+    assert check_drift_cap(samples, 1000).ok
+    witness = {w["sample_id"]: w["conforming_true_utc"] for w in check_drift_cap(samples, 1000).witness}
+    assert witness["a"].startswith("2026-12-06T02:00:01")
+    assert witness["b"].startswith("2026-12-06T02:10:01")
+
+
+def test_non_adjacent_pair_is_the_one_reported():
+    # Same example as the API test: a/b and b/c each miss by ~1.1s, a/c by
+    # ~2.2s, so the *non-adjacent* pair is the strongest contradiction.
+    samples = [_s("a", 0, 0), _s("b", 900, 902), _s("c", 1800, 1804)]
+    r = check_drift_cap(samples, 1000)
+    assert not r.ok
+    assert r.offending_sample_ids == ["a", "c"]
+    assert r.offending_local_delta_seconds == pytest.approx(-1800.0)
+    # No admissible true delta exists: the allowed band and the ranges' own
+    # delta possibilities do not overlap (allowed [-1801.8, -1798.2], samples
+    # force exactly -1804).
+    assert r.offending_true_delta_seconds[1] < r.offending_true_delta_seconds[0]
+
+
+def test_a_cap_within_the_samples_proven_rate_holds_and_one_above_fails():
+    # 600s local delta with a 600.6s true delta is 1000ppm, not 1001ppm.
+    samples = [_s("a", 0, 1), _s("b", 600, 601.6)]
+    assert check_drift_cap(samples, 1000).ok
+    assert not check_drift_cap(samples, 999).ok
+
+
+def test_same_local_reading_must_map_to_the_same_true_instant():
+    # D = 0 forces E = 0: two ranges that never share an instant conflict.
+    r = check_drift_cap([_s("a", 0, 0), _s("b", 0, 10)], 1000)
+    assert not r.ok
+    assert r.offending_sample_ids == ["a", "b"]
+    # Overlapping ranges on one reading are fine (either common instant works).
+    r = check_drift_cap(
+        [
+            TimeSample("a", dt(6, 2, 0), dt(6, 2, 0), dt(6, 2, 2)),
+            TimeSample("b", dt(6, 2, 0), dt(6, 2, 1), dt(6, 2, 3)),
+        ],
+        1000,
+    )
+    # It is compatible, but one reading cannot prove a rate yet.
+    assert r.needs_more_samples
+
+
+def test_witness_satisfies_every_pair_and_range():
+    samples = [
+        TimeSample("a", dt(6, 2, 0), dt(6, 2, 0), dt(6, 2, 4)),
+        TimeSample("b", dt(6, 2, 7), dt(6, 2, 7), dt(6, 2, 11)),
+        TimeSample("c", dt(6, 2, 20), dt(6, 2, 20), dt(6, 2, 24)),
+    ]
+    r = check_drift_cap(samples, 1000)
+    assert r.ok
+    times = {
+        w["sample_id"]: parse_instant(w["conforming_true_utc"]) for w in r.witness
+    }
+    for s in samples:
+        assert s.utc_low <= times[s.sample_id] <= s.utc_high
+    for i, a in enumerate(samples):
+        for b in samples[i + 1:]:
+            d = (a.local_ts - b.local_ts).total_seconds()
+            e = (times[a.sample_id] - times[b.sample_id]).total_seconds()
+            assert abs(e - d) <= 1000e-6 * abs(e) + 1e-6
+
+
+def test_invalid_sample_is_rejected_not_fatal_for_the_check():
+    bad = TimeSample("bad", dt(6, 2, 0), dt(6, 2, 5), dt(6, 2, 1))
+    r = check_drift_cap([bad, _s("a", 0, 0), _s("b", 60, 60)], 1000)
+    assert r.rejected_sample_ids == ["bad"]
+    assert r.ok
+
+
+def test_drift_range_is_enforced_for_the_check():
+    with pytest.raises(ValueError, match="1..1000 ppm"):
+        check_drift_cap([_s("a", 0, 0), _s("b", 60, 60)], 0.5)
+    with pytest.raises(ValueError, match="1..1000 ppm"):
+        check_drift_cap([_s("a", 0, 0), _s("b", 60, 60)], 1000.5)

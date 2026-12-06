@@ -1,10 +1,10 @@
 """State-machine tests: waiting cap, late samples, freezing, 待核."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.store import DrillStore
+from app.store import ConfigChangeConflict, DrillStore, DriftCheckFailed
 
 UTC = timezone.utc
 
@@ -161,3 +161,122 @@ def test_invalid_sample_is_rejected_at_ingestion():
             local_ts=dt(2, 10), utc_low=dt(2, 0), utc_high=dt(3, 30),
             sample_id="BAD",
         )
+
+
+# ---------------------------------------------------------------------------
+# Drift-cap change: check then apply against the same round
+# ---------------------------------------------------------------------------
+
+
+def add_consistent_pair(store: DrillStore) -> None:
+    """Two readings whose implied rate is 0 ppm, so any cap in 1..1000 holds."""
+    store.add_sample(
+        local_ts=dt(2, 0), utc_low=dt(2, 0), utc_high=dt(2, 0, 1), sample_id="S1"
+    )
+    store.add_sample(
+        local_ts=dt(2, 10), utc_low=dt(2, 10), utc_high=dt(2, 10, 1), sample_id="S2"
+    )
+
+
+def test_check_is_read_only_and_reports_the_round():
+    store = make_store()
+    add_consistent_pair(store)
+    before = store.drift_ppm
+    result = store.check_drift_cap(500)
+    assert result.ok
+    assert result.checked_sample_ids == ["S1", "S2"]
+    assert store.drift_ppm == before
+    view = store.round_view()
+    assert view["round_id"] == 1
+    assert view["revision"] == 3  # reset + two samples
+    assert view["sample_ids"] == ["S1", "S2"]
+
+
+def test_check_without_two_readings_asks_for_more_samples():
+    store = make_store()
+    result = store.check_drift_cap(500)
+    assert result.needs_more_samples
+    store.add_sample(
+        local_ts=dt(2, 0), utc_low=dt(2, 0), utc_high=dt(2, 0, 1), sample_id="S1"
+    )
+    assert store.check_drift_cap(500).needs_more_samples
+
+
+def test_apply_commits_and_reopens_the_round_for_the_new_cap():
+    store = make_store()
+    add_consistent_pair(store)
+    rv = store.round_view()["revision"]
+    applied = store.apply_drift_cap(500, expected_round=1, expected_revision=rv)
+    assert store.drift_ppm == 500
+    assert applied["previous_drift_ppm"] == 75
+    assert applied["round"]["closed_reason"] == "drift_cap_changed"
+    assert applied["check"]["ok"] is True
+    # The evidence is recorded, not just the number.
+    basis = store.round_view()["drift_ppm_basis"]
+    assert basis["checked_sample_ids"] == ["S1", "S2"]
+    assert store.audit[-1]["event"] == "config.drift_cap.change"
+
+
+def test_apply_refuses_when_a_sample_arrived_after_the_check():
+    store = make_store()
+    add_consistent_pair(store)
+    checked = store.round_view()["revision"]
+    store.add_sample(
+        local_ts=dt(2, 20), utc_low=dt(2, 20), utc_high=dt(2, 20, 1), sample_id="S3"
+    )
+    with pytest.raises(ConfigChangeConflict, match="samples changed"):
+        store.apply_drift_cap(500, expected_round=1, expected_revision=checked)
+    assert store.drift_ppm == 75
+
+
+def test_apply_refuses_a_check_from_a_previous_round():
+    store = make_store()
+    add_consistent_pair(store)
+    store.reset(initial_clock=dt(2, 0))
+    add_consistent_pair(store)
+    assert store.round_view()["round_id"] == 2
+    with pytest.raises(ConfigChangeConflict, match="round changed"):
+        store.apply_drift_cap(500, expected_round=1, expected_revision=3)
+    assert store.drift_ppm == 75
+
+
+def test_apply_refuses_a_cap_the_round_contradicts():
+    store = make_store()
+    # 600s local, 600.6s true: |E - D| = 0.6, allowed at 1000 ppm (<= 0.6006)
+    # but not at 999 ppm (<= 0.5994).
+    store.add_sample(local_ts=dt(2, 0), utc_low=dt(2, 0, 1), utc_high=dt(2, 0, 1), sample_id="S1")
+    store.add_sample(
+        local_ts=dt(2, 10),
+        utc_low=dt(2, 10, 1) + timedelta(milliseconds=600),
+        utc_high=dt(2, 10, 1) + timedelta(milliseconds=600),
+        sample_id="S2",
+    )
+    assert store.check_drift_cap(1000).ok
+    with pytest.raises(DriftCheckFailed):
+        store.apply_drift_cap(999, expected_round=1, expected_revision=store.round_view()["revision"])
+    rejected = store.config_checks[-1]
+    assert rejected["action"] == "apply-rejected"
+    assert rejected["conflicting_sample_ids"] == ["S1", "S2"]
+    assert store.drift_ppm == 75
+
+
+def test_change_takes_effect_for_pending_alarms_but_not_published_ones():
+    store = make_store(drift_ppm=75, wait_cap_minutes=5)
+    # Alarm Q publishes at the old cap before the change.  PRE's range is
+    # chosen to be consistent with the pair added later (same reading as S2).
+    store.add_sample(local_ts=dt(2, 10), utc_low=dt(2, 10), utc_high=dt(2, 10, 1), sample_id="PRE")
+    store.add_alarm(local_ts=dt(2, 12), alarm_id="Q")
+    store.advance(6)
+    before_q = store.alarm_view("Q")["utc_window"]
+    assert store.alarm_view("Q")["status"] == "published"
+
+    # A pending alarm arrives after publication; it stays pending until its
+    # own 5-minute cap.  New round evidence (a consistent pair) then lets the
+    # cap change; P's estimate must be recomputed under the new cap.
+    store.add_alarm(local_ts=dt(2, 12), alarm_id="P")
+    add_consistent_pair(store)
+    store.apply_drift_cap(400, expected_round=1, expected_revision=store.round_view()["revision"])
+    pending = store.alarm_view("P")
+    assert pending["status"] == "pending"
+    # Q keeps its frozen label.
+    assert store.alarm_view("Q")["utc_window"] == before_q
